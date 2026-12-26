@@ -1,0 +1,43 @@
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: kurz-lang/kurz
+          path: kurz
+      - name: Set up Kurz
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: kurz\setup.cmd
+      - name: Set up Kurz
+        shell: bash
+        run: |
+          [ "$RUNNER_OS" = Windows ] || kurz/setup.sh
+          echo "$PWD/kurz" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v5
+        with:
+          path: server
+      - name: Test the suggestions
+        shell: bash
+        working-directory: server
+        run: kurz test suggest.kurz
+      - name: Test the server
+        shell: bash
+        working-directory: server
+        run: |
+          end=
+          [ "$RUNNER_OS" = Windows ] && end=.exe
+          kurz build kurz-lsp.kurz
+          kurz run tests/run.kurz "./kurz-lsp$end" "../kurz/kurz$end"

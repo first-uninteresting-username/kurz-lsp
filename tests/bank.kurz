@@ -1,0 +1,7 @@
+# Money that belongs to someone
+model Account:
+    owner: text
+    balance: int = 0
+
+# Opens an account with nothing in it
+new_account(owner: text) = Account(owner)

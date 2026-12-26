@@ -1,0 +1,5 @@
+*.exe
+/kurz-lsp
+/kurz-lsp-*
+/tests/a é/
+/packages/

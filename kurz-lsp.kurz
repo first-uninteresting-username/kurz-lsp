@@ -1,0 +1,407 @@
+# The language server for Kurz: it tells editors about mistakes, suggestions, explanations and where names are made,
+# through the Language Server Protocol (LSP). An editor starts it with: kurz-lsp [the Kurz compiler]
+use "suggest.kurz"
+use "pipe.c":
+    kurz_lsp_read(): text
+    kurz_lsp_write(message: text)
+    kurz_lsp_decode(address: text): text
+
+VERSION :: "0.0.1"
+
+# What the editor sends. Everything that is not here is left out while reading.
+model Head:
+    method: text = ""
+model NumberId:
+    id: int
+model TextId:
+    id: text
+model Position:
+    line: int = 0
+    character: int = 0
+model Document:
+    uri: text = ""
+    text: text = ""
+model Change:
+    text: text = ""
+model Given:
+    textDocument: Document = Document()
+    position: Position = Position()
+    contentChanges: [Change] = []
+model AskedRequest:
+    params: Given = Given()
+model General:
+    positionEncodings: [text] = []
+model Abilities:
+    general: General = General()
+model Options:
+    path: text = ""
+    check: bool = true
+model Start:
+    capabilities: Abilities = Abilities()
+model StartRequest:
+    params: Start = Start()
+model StartOptions:
+    initializationOptions: Options = Options()
+model OptionsRequest:
+    params: StartOptions = StartOptions()
+
+# What the server sends
+model Range:
+    start: Position
+    end: Position
+model Location:
+    uri: text
+    range: Range
+model Markup:
+    kind: text
+    value: text
+model Item:
+    label: text
+    kind: int
+    detail: text
+    documentation: Markup
+    sortText: text
+model Hover:
+    contents: Markup
+    range: Range
+model Symbol:
+    name: text
+    kind: int
+    range: Range
+    selectionRange: Range
+    children: [Symbol]
+model Edit:
+    range: Range
+    newText: text
+model Problem:
+    range: Range
+    severity: int
+    source: text
+    message: text
+model Problems:
+    uri: text
+    diagnostics: [Problem]
+model Input:
+    label: text
+model Help:
+    label: text
+    documentation: Markup
+    parameters: [Input]
+model Helps:
+    signatures: [Help]
+    activeSignature: int
+    activeParameter: int
+model Notice:
+    type: int
+    message: text
+
+# The numbers that LSP gives to kinds of names
+ITEM_KINDS :: {keyword = 14, function = 3, method = 2, field = 5, model = 7, case = 20, constant = 21, variable = 6, type = 25}
+SYMBOL_KINDS :: {function = 12, method = 6, field = 8, model = 5, case = 22, constant = 14}
+
+# A file that is open in the editor, or that an open one uses
+model File:
+    uri: text
+    path: text
+    source: text
+    program: Program
+
+files: {text: File} := {}                       # the open ones, by uri
+others: {text: File} := {}                      # the ones that they use, by path
+shown: {text: [text]} := {}                     # the uris that have mistakes from checking a uri
+counts_units := true                            # whether columns count UTF-16 units, as in LSP, and not characters
+compiler := if arguments().length > 0: arguments()[0] else: ""
+checks := true
+has_ended := false
+
+is_windows() = environment("OS") == "Windows_NT"
+
+# Sending
+respond(id: text, result: text) = kurz_lsp_write("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}\}")
+respond_problem(id: text, code: int, message: text) = kurz_lsp_write("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":{code},\"message\":{to_json(message)}\}\}")
+notify(method: text, params: text) = kurz_lsp_write("\{\"jsonrpc\":\"2.0\",\"method\":{to_json(method)},\"params\":{params}\}")
+
+# Addresses and paths
+path_of(uri: text): text =
+    path := kurz_lsp_decode(uri.replace("file://", ""))
+    # file:///C:/a.kurz is C:/a.kurz
+    if path.matches("/[A-Za-z]:.*"): path[1..] else: path
+
+SAFE :: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/"
+HEX :: "0123456789ABCDEF"
+
+uri_of(path: text): text =
+    for uri, file in files: if file.path == path: return uri
+    parts: [text] = []
+    for byte in path.replace("\\", "/").bytes():
+        c := if byte < 128: char(byte) else: ""
+        parts.add(if c != "" and SAFE.has(c): c else: "%{HEX[byte // 16]}{HEX[byte % 16]}")
+    "file://{if path.starts_with("/"): "" else: "/"}{parts.join("")}"
+
+folder_of(path: text): text =
+    end := path.length
+    while end > 0 and path[end - 1] not in ["/", "\\"]: end--
+    path[..<end]
+
+# Columns: characters outside the first 65536 are two UTF-16 units
+units(c: text): int = if c.code() > 65535: 2 else: 1
+
+column_from(line: text, given: int): int =
+    if not counts_units: return given
+    left, column := given, 0
+    for c in line.characters():
+        if left <= 0: return column
+        left -= units(c)
+        column++
+    column
+
+column_to(line: text, column: int): int =
+    if not counts_units: return column
+    line.characters()[..<column].map(units(it)).sum()
+
+range_in(file: File, line: int, from: int, to: int): Range =
+    row := if line < file.program.raw.length: file.program.raw[line] else: ""
+    Range(Position(line, column_to(row, from)), Position(line, column_to(row, to)))
+
+place_of(file: File, word: Word): Range = range_in(file, word.line, word.column, word.column + word.name.length)
+
+# a/b/../c.kurz is a/c.kurz. Without this, two files that use each other through .. would never end.
+plain_path(path: text): text =
+    parts: [text] = []
+    for part in path.replace("\\", "/").split("/"):
+        if part == ".." and parts.length > 0 and parts.last() not in ["", ".."]: parts.remove_last()
+        else if part != ".": parts.add(part)
+    parts.join("/")
+
+# Where a file or package that a program uses is, or "" if it is not there
+find_used(name: text, folder: text): text =
+    if name.ends_with(".kurz"):
+        path := plain_path("{folder}{name}")
+        return if file_exists(path): path else: ""
+    above := folder
+    while above != "":
+        place := "{above}packages/{name}/{name}.kurz"
+        if file_exists(place): return place
+        above = folder_of(above[..<above.length - 1])
+    ""
+
+used_file(path: text): File =
+    for uri, file in files: if file.path == path: return file
+    source := read(path, "")
+    if path in others and others[path].source == source: return others[path]
+    others[path] = File(uri_of(path), path, source, read_program(source))
+    others[path]
+
+add_used(file: File, found: [File]) =
+    for name in used_files(file.program):
+        path := find_used(name, folder_of(file.path))
+        if path != "" and not found.any(x => x.path == path):
+            used := used_file(path)
+            found.add(used)
+            add_used(used, found)
+
+# The words that a file gets from the files it uses: their functions, models and constants
+words_from(file: File): [Word] =
+    found := [file]
+    add_used(file, found)
+    words: [Word] = []
+    for used in found[1..]:
+        for word in used.program.words:
+            if word.kind != "variable":
+                words.add(Word(word.name, word.kind, word.of, word.form, word.about, word.line, word.column, word.scope, word.type, word.value, word.part, used.path))
+    words
+
+# The answers. "null" is nothing.
+explained(word: Word): text = "```kurz\n{word.form}\n```{if word.about != "": "\n{word.about}" else: ""}"
+
+complete(file: File, line: int, column: int): text =
+    items := suggestions(file.program, words_from(file), line, column).map(word => Item(
+        word.name, ITEM_KINDS[word.kind], word.form, Markup("plaintext", word.about),
+        # the names of this program first, then the words of the language
+        "{if word.line >= 0: 0 else if word.kind == "keyword": 2 else: 1}{word.name}"
+    ))
+    "\{\"isIncomplete\":false,\"items\":{to_json(items)}\}"
+
+hover(file: File, line: int, column: int): text =
+    found := meaning(file.program, words_from(file), line, column)
+    if found.found.length == 0: return "null"
+    texts := found.found[..<min(3, found.found.length)].map(explained(it))
+    to_json(Hover(Markup("markdown", texts.join("\n\n")), range_in(file, line, found.start, found.start + found.name.length)))
+
+define(file: File, line: int, column: int): text =
+    places: [Location] = []
+    for word in meaning(file.program, words_from(file), line, column).found:
+        if word.line >= 0:
+            there := if word.path == "": file else: used_file(word.path)
+            places.add(Location(there.uri, place_of(there, word)))
+    to_json(places)
+
+help(file: File, line: int, column: int): text =
+    call := call_at(file.program, words_from(file), line, column)
+    if call.found.length == 0: return "null"
+    helps := call.found[..<min(3, call.found.length)].map(word => make_help(word))
+    to_json(Helps(helps, 0, call.input))
+
+make_help(word: Word): Help =
+    parts := signature(word)
+    Help(parts.label, Markup("plaintext", word.about), parts.inputs.map(x => Input(x)))
+
+outline(file: File): text =
+    top: [Symbol] = []
+    models: {text: Symbol} = {}
+    for word in file.program.words:
+        if word.kind in SYMBOL_KINDS:
+            none: [Symbol] = []
+            made := Symbol(word.name, SYMBOL_KINDS[word.kind], whole_line(file, word.line), place_of(file, word), none)
+            if word.kind == "model": models[word.name] = made
+            if word.of != "" and word.of in models:
+                owner := models[word.of]
+                owner.children.add(made)
+                if word.line > owner.range.end.line: owner.range = Range(owner.range.start, made.range.end)
+            else: top.add(made)
+    to_json(top)
+
+whole_line(file: File, line: int): Range =
+    row := if line < file.program.raw.length: file.program.raw[line] else: ""
+    range_in(file, line, indent_of(row), row.length)
+
+indent_of(row: text): int =
+    for i, c in row: if c != " " and c != "\t": return i
+    0
+
+# Files for a moment, such as the output of the compiler
+temporary(end: text): text =
+    folder := environment("TMPDIR", environment("TEMP", "/tmp"))
+    "{folder}/kurz-lsp-{random(1, 1000000000000000)}{end}"
+
+# With kurz format. It works on a copy, so changes that are not saved are formatted too. A program with a mistake in its
+# layout stays as it is.
+format_file(file: File): text =
+    if compiler == "": return "null"
+    copy := temporary(".kurz")
+    output := temporary(".txt")
+    write(copy, file.source)
+    code := run_with_files([compiler, "format", copy], "", output)
+    made := if code == 0: read(copy) else: file.source
+    delete_file(copy)
+    delete_file(output)
+    edits: [Edit] = []
+    last := file.program.raw.length - 1
+    if made != file.source: edits.add(Edit(Range(Position(0, 0), range_in(file, last, 0, file.program.raw[last].length).end), made))
+    to_json(edits)
+
+# Compiles a program without running it, and shows its mistake at its line
+check_file(file: File) =
+    if not checks or compiler == "" or not file.uri.starts_with("file:") or not file_exists(file.path): return
+    output := temporary(".txt")
+    code := run_with_files([compiler, "llvm", file.path], "", output)
+    found: [Mistake] = if code == 0: [] else: mistakes(read(output, ""))
+    delete_file(output)
+    clear_mistakes(file.uri)
+    uris: [text] = []
+    for mistake in found:
+        # the mistake can be in another file that this one uses
+        other := plain_path("{folder_of(file.path)}{mistake.file}")
+        there := if other != file.path and file_exists(other): used_file(other) else: file
+        problem := Problem(whole_line(there, mistake.line), 1, "kurz", mistake.message)
+        notify("textDocument/publishDiagnostics", to_json(Problems(there.uri, [problem])))
+        uris.add(there.uri)
+    shown[file.uri] = uris
+
+clear_mistakes(uri: text) =
+    none: [Problem] = []
+    for old in shown.get(uri, []): notify("textDocument/publishDiagnostics", to_json(Problems(old, none)))
+    shown.remove(uri)
+
+find_compiler(): text =
+    name := if is_windows(): "kurz.exe" else: "kurz"
+    for folder in environment("PATH").split(if is_windows(): ";" else: ":"):
+        if folder != "" and file_exists("{folder}/{name}"): return "{folder}/{name}"
+    ""
+
+initialize(id: text, message: text) =
+    wanted := from_json(message, StartRequest).params.capabilities.general.positionEncodings
+    counts_units = "utf-32" not in wanted
+    # the options can be of any kind, so wrong ones are left out
+    options := try: from_json(message, OptionsRequest).params.initializationOptions catch: Options()
+    if options.path != "": compiler = options.path
+    if compiler == "": compiler = find_compiler()
+    checks = options.check
+    respond(id, "\{\"serverInfo\":\{\"name\":\"kurz-lsp\",\"version\":\"{VERSION}\"\},\"capabilities\":\{" +
+        "\"positionEncoding\":\"{if counts_units: "utf-16" else: "utf-32"}\"," +
+        "\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":true\}," +
+        "\"completionProvider\":\{\"triggerCharacters\":[\".\"]\}," +
+        "\"signatureHelpProvider\":\{\"triggerCharacters\":[\"(\",\",\"]\}," +
+        "\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true\}\}")
+
+answer(id: text, method: text, message: text) =
+    given := from_json(message, AskedRequest).params
+    if given.textDocument.uri not in files:
+        respond_problem(id, -32602, "this file is not open: {given.textDocument.uri}")
+        return
+    file := files[given.textDocument.uri]
+    line := given.position.line
+    row := if line < file.program.raw.length: file.program.raw[line] else: ""
+    column := column_from(row, given.position.character)
+    result := match method:
+        "textDocument/completion": complete(file, line, column)
+        "textDocument/hover": hover(file, line, column)
+        "textDocument/definition": define(file, line, column)
+        "textDocument/signatureHelp": help(file, line, column)
+        "textDocument/documentSymbol": outline(file)
+        else: format_file(file)
+    respond(id, result)
+
+ANSWERED :: ["textDocument/completion", "textDocument/hover", "textDocument/definition", "textDocument/signatureHelp", "textDocument/documentSymbol", "textDocument/formatting"]
+
+request(id: text, method: text, message: text) =
+    if has_ended: respond_problem(id, -32600, "the server was told to end")
+    else if method == "initialize": initialize(id, message)
+    else if method == "shutdown":
+        has_ended = true
+        respond(id, "null")
+    else if method in ANSWERED: answer(id, method, message)
+    else: respond_problem(id, -32601, "kurz-lsp has no {method}")
+
+notice(method: text, message: text) =
+    if method == "initialized" and compiler == "":
+        notify("window/showMessage", to_json(Notice(2, "Kurz was not found, so mistakes are not shown. Put it in the PATH, or give its place to kurz-lsp: kurz-lsp <the Kurz compiler>")))
+    if method not in ["textDocument/didOpen", "textDocument/didChange", "textDocument/didSave", "textDocument/didClose"]: return
+    given := from_json(message, AskedRequest).params
+    uri := given.textDocument.uri
+    if method == "textDocument/didOpen": files[uri] = File(uri, path_of(uri), given.textDocument.text, read_program(given.textDocument.text))
+    if uri not in files: return
+    if method == "textDocument/didChange":
+        for change in given.contentChanges: files[uri] = File(uri, path_of(uri), change.text, read_program(change.text))
+    else if method == "textDocument/didClose":
+        clear_mistakes(uri)
+        files.remove(uri)
+    else: check_file(files[uri])
+
+# The id of a request as JSON, or "" for a notice
+id_of(message: text): text =
+    try: "{from_json(message, NumberId).id}"
+    catch: try_text_id(message)
+
+try_text_id(message: text): text = try: to_json(from_json(message, TextId).id) catch: ""
+
+handle(message: text) =
+    method := ""
+    try: method = from_json(message, Head).method
+    catch:
+        respond_problem("null", -32700, "this is not JSON")
+        return
+    id := id_of(message)
+    if method == "": return                      # an answer from the editor
+    if method == "exit": exit(if has_ended: 0 else: 1)
+    if id == "":
+        try: notice(method, message)
+        catch problem: warn("{method}: {problem}")
+    else:
+        try: request(id, method, message)
+        catch problem: respond_problem(id, -32603, problem)
+
+while true:
+    message := kurz_lsp_read()
+    if message == "": exit(if has_ended: 0 else: 1)
+    handle(message)

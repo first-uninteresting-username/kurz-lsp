@@ -1,0 +1,859 @@
+# What the server knows about a program without running it: the names in it, their types as far as they are clear, and
+# what fits at a place. The words of the language are in words.kurz.
+use "words.kurz"
+
+# A piece of a line. Text in quotes starts with the value TEXT_START and ends with TEXT_END; the code inside "{...}" is
+# between them, with its brackets.
+model Token:
+    value: text
+    column: int
+    is_name() = value != TEXT_START and value != TEXT_END and (value[0..0].is_letter() or value[0..0] == "_")
+    is_kind() = is_name() and value[0..0] != "_" and value[0..0] == value[0..0].upper()
+
+TEXT_START :: "<text"
+TEXT_END :: "text>"
+OPENING :: ["(", "[", "\{", TEXT_START]
+CLOSING :: [")", "]", "}", TEXT_END]
+SYMBOLS :: ["..<", "<<=", ">>=", ":=", "::", "==", "!=", "<=", ">=", "=>", "+=", "-=", "*=", "/=", "..", "//", "++", "--", "<<", ">>"]
+
+model Line:
+    tokens: [Token]
+    indent: int
+    inside: text                                 # "text" or "comment" if the line ends in one
+    starts_long: bool                            # whether it starts inside """
+    ends_long: bool
+    scope: int = -1                              # the line where the function around it starts, or -1
+    model_name: text = ""
+
+# A name of the program or a word of the language. of is the model or the kind of value that it belongs to.
+# value and part: where the type of a variable can be found, and which part of that value it is (see ITEM).
+model Word:
+    name: text
+    kind: text
+    of: text
+    form: text
+    about: text
+    line: int = -1
+    column: int = 0
+    scope: int = -1
+    type: text = ""
+    value: [Token] = []
+    part: int = 0
+    path: text = ""
+
+WHOLE :: 0
+ITEM :: 1
+FIRST :: 2                                       # of for first, second in value
+SECOND :: 3
+
+model Program:
+    raw: [text]
+    lines: [Line]
+    words: [Word]
+
+NO_LINE :: Line([], 0, "", false, false)
+
+read_line(chars: [text], starts_long: bool): Line =
+    tokens: [Token] = []
+    open: [text] = if starts_long: ["\"\"\""] else: []
+    if starts_long: tokens.add(Token(TEXT_START, 0))
+    i := 0
+    while i < chars.length and chars[i] in [" ", "\t"]: i++
+    indent := i
+    if starts_long: i = 0
+    is_comment := false
+    while i < chars.length:
+        c := chars[i]
+        three := c == "\"" and i + 2 < chars.length and chars[i + 1] == "\"" and chars[i + 2] == "\""
+        top := if open.length > 0: open.last() else: ""
+        if top == "\"" or top == "\"\"\"":
+            if c == "\\": i++
+            else if c == "\"" and (top == "\"" or three):
+                open.remove_last()
+                i += top.length - 1
+                tokens.add(Token(TEXT_END, i))
+            else if c == "\{":
+                open.add("\{")
+                tokens.add(Token("\{", i))
+            i++
+        else if c == "\"":
+            mark := if three: "\"\"\"" else: "\""
+            open.add(mark)
+            tokens.add(Token(TEXT_START, i))
+            i += mark.length
+        else if c == "#":
+            is_comment = true
+            break
+        else if c in [" ", "\t"]: i++
+        else if c.is_letter() or c == "_" or c.is_digit():
+            start := i
+            has_point := false
+            while i < chars.length and (chars[i].is_letter() or chars[i] == "_" or chars[i].is_digit() or (chars[i] == "." and c.is_digit() and not has_point and i + 1 < chars.length and chars[i + 1].is_digit())):
+                if chars[i] == ".": has_point = true
+                i++
+            tokens.add(Token(chars[start..<i].join(""), start))
+        else:
+            symbol := c
+            for size in [3, 2]:
+                if symbol.length == 1 and i + size <= chars.length:
+                    longer := chars[i..<i + size].join("")
+                    if longer in SYMBOLS: symbol = longer
+            if c == "\{": open.add("(")
+            if c == "}" and open.length > 0: open.remove_last()
+            tokens.add(Token(symbol, i))
+            i += symbol.length
+    top := if open.length > 0: open.last() else: ""
+    inside := if is_comment: "comment" else if top == "\"" or top == "\"\"\"": "text" else: ""
+    Line(tokens, indent, inside, starts_long, open.length > 0 and open[0] == "\"\"\"")
+
+read_program(source: text): Program =
+    raw := source.replace("\r\n", "\n").split("\n")
+    lines: [Line] = []
+    long := false
+    for line in raw:
+        made := read_line(line.characters(), long)
+        long = made.ends_long
+        lines.add(made)
+    Program(raw, lines, scan(raw, lines))
+
+value_at(tokens: [Token], i: int): text = if i >= 0 and i < tokens.length: tokens[i].value else: ""
+
+# The place of the bracket that closes the one at start, or -1
+closing_of(tokens: [Token], start: int): int =
+    depth := 0
+    for i in start..<tokens.length:
+        if tokens[i].value in OPENING: depth++
+        if tokens[i].value in CLOSING:
+            depth--
+            if depth == 0: return i
+    -1
+
+# The place of the bracket that opens the one at end, or -1
+opening_of(tokens: [Token], end: int): int =
+    depth := 0
+    for i in end..0 by -1:
+        if tokens[i].value in CLOSING: depth++
+        if tokens[i].value in OPENING:
+            depth--
+            if depth == 0: return i
+    -1
+
+# The parts between commas that are not inside brackets
+parts_of(tokens: [Token]): [[Token]] =
+    parts: [[Token]] = []
+    if tokens.length == 0: return parts
+    part: [Token] = []
+    depth := 0
+    for token in tokens:
+        if token.value in OPENING: depth++
+        if token.value in CLOSING: depth--
+        if token.value == "," and depth == 0:
+            parts.add(part)
+            part = []
+        else: part.add(token)
+    parts.add(part)
+    parts
+
+find_symbol(tokens: [Token], symbols: [text], start: int): int =
+    depth := 0
+    for i in start..<tokens.length:
+        if tokens[i].value in OPENING: depth++
+        if tokens[i].value in CLOSING: depth--
+        if depth == 0 and tokens[i].value in symbols: return i
+    -1
+
+is_type(tokens: [Token]): bool = tokens.length > 0 and tokens.all(x => x.is_name() or x.value in ["[", "]", "\{", "}", "(", ")", ",", ":"])
+
+# A type as it is written, without "or nothing"
+type_text(tokens: [Token]): text =
+    kept := tokens.map(.value)
+    end := kept.find("or")
+    if end > 0: kept = kept[..<end]
+    kept.join(" ").replace("[ ", "[").replace(" ]", "]").replace("\{ ", "\{").replace(" }", "}").replace(" :", ":").replace(" ,", ",")
+
+is_keyword(name: text): bool = LANGUAGE.any(x => x.kind == "keyword" and x.name == name)
+
+# If this line starts a function, the place of the ) after its inputs, or -1:
+# name(inputs) = or name(inputs): type = or name(inputs): with a block below
+head_end(tokens: [Token], start: int): int =
+    if start + 2 >= tokens.length or not tokens[start].is_name() or tokens[start].is_kind() or value_at(tokens, start + 1) != "(": return -1
+    if is_keyword(tokens[start].value): return -1
+    end := closing_of(tokens, start + 1)
+    if end == -1: return -1
+    next := value_at(tokens, end + 1)
+    if next == "=": return end
+    if next != ":": return -1
+    if end + 2 == tokens.length: return end
+    equals := find_symbol(tokens, ["="], end + 2)
+    if equals > 0 and is_type(tokens[end + 2..<equals]): end else: -1
+
+# The comment lines right above a line, as one text
+comment_above(raw: [text], line: int): text =
+    parts: [text] = []
+    i := line - 1
+    while i >= 0 and raw[i].trim().starts_with("#"):
+        parts.insert(0, raw[i].trim()[1..].trim())
+        i--
+    parts.join(" ")
+
+model Scanner:
+    raw: [text]
+    words: [Word] = []
+    line: int = 0
+    scope: int = -1
+
+    add(token: Token, kind: text, of: text = "", type: text = "", value: [Token] = [], part: int = 0) =
+        if token.value != "_":
+            about := if kind in ["variable", "case"]: "" else: comment_above(raw, line)
+            words.add(Word(token.value, kind, of, raw[line].trim(), about, line, token.column, if kind == "variable": scope else: -1, type, value, part))
+
+    # name, name: type and name: type = value, between ( and )
+    add_inputs(tokens: [Token], kind: text, of: text = "") =
+        for part in parts_of(tokens):
+            if part.length > 0 and part[0].is_name():
+                equals := find_symbol(part, ["="], 0)
+                end := if equals > 0: equals else: part.length
+                type := if value_at(part, 1) == ":" and end > 2: type_text(part[2..<end]) else: ""
+                value: [Token] = if equals > 0: part[equals + 1..] else: []
+                add(part[0], kind, of, type, value)
+
+    # The names that := and :: make, also after a colon as in: else: x := 1
+    add_made(tokens: [Token], at: int) =
+        kind := if tokens[at].value == "::": "constant" else: "variable"
+        start := at
+        while start > 0 and (tokens[start - 1].value in [",", "(", ")"] or (tokens[start - 1].is_name() and not is_keyword(tokens[start - 1].value))): start--
+        names := tokens[start..<at].where(.is_name())
+        rest := tokens[at + 1..]
+        values := parts_of(rest)
+        for i, name in names:
+            value: [Token] = if names.length == 1: rest elif values.length == names.length: values[i] else: []
+            add(name, kind, "", "", value)
+
+    add_loop(tokens: [Token], start: int) =
+        end := find_symbol(tokens, ["in"], start)
+        if end > start:
+            stop := find_symbol(tokens, [":"], end)
+            value := tokens[end + 1..<(if stop > 0: stop else: tokens.length)]
+            names := tokens[start + 1..<end]
+            simple := names.all(x => x.is_name() or x.value == ",")
+            found := names.where(.is_name())
+            for i, name in found:
+                part := if found.length == 1: ITEM else if i == 0: FIRST else: SECOND
+                if simple and found.length <= 2: add(name, "variable", "", "", value, part)
+                else: add(name, "variable")
+
+    # The inputs of a small function. In items.map(x => ...), x is an item of items.
+    add_small(tokens: [Token], arrow: int) =
+        if value_at(tokens, arrow - 1) == ")":
+            start := opening_of(tokens, arrow - 1)
+            if start >= 0: add_inputs(tokens[start + 1..<arrow - 1], "variable")
+        else if arrow > 0 and tokens[arrow - 1].is_name():
+            add(tokens[arrow - 1], "variable", "", "", called_on(tokens[..<arrow - 1]), ITEM)
+
+    add_line(tokens: [Token]) =
+        first := tokens[0]
+        colon := if value_at(tokens, 1) == ":": find_symbol(tokens, ["=", ":=", "::"], 2) else: -1
+        if colon > 0 and first.is_name() and not is_keyword(first.value) and is_type(tokens[2..<colon]) and (tokens[colon].value != "=" or not first.is_kind()):
+            add(first, if tokens[colon].value == "::": "constant" else: "variable", "", type_text(tokens[2..<colon]), tokens[colon + 1..])
+        # a case of a match, such as Circle(r): r * 2
+        if first.is_kind() and value_at(tokens, 1) == "(":
+            end := closing_of(tokens, 1)
+            if end > 0 and value_at(tokens, end + 1) == ":":
+                for token in tokens[2..<end]: if token.is_name() and not token.is_kind(): add(token, "variable")
+        for i, token in tokens:
+            if token.value in [":=", "::"] and i != colon: add_made(tokens, i)
+            else if token.value == "for": add_loop(tokens, i)
+            else if token.value == "=>": add_small(tokens, i)
+            else if token.value == "catch" and i + 1 < tokens.length and tokens[i + 1].is_name(): add(tokens[i + 1], "variable", "", "text")
+
+# What the call around the end of these tokens belongs to: items in items.where(x
+called_on(tokens: [Token]): [Token] =
+    depth := 0
+    for i in tokens.length - 1..0 by -1:
+        if tokens[i].value in CLOSING: depth++
+        if tokens[i].value in OPENING:
+            if depth == 0:
+                nothing_there: [Token] = []
+                if tokens[i].value != "(" or value_at(tokens, i - 2) != ".": return nothing_there
+                return chain_before(tokens, i - 2)
+            depth--
+    []
+
+# The whole value that ends before a place, such as shop.items(1) in: print(shop.items(1).
+chain_before(tokens: [Token], end: int): [Token] =
+    start := end
+    while start > 0:
+        last := tokens[start - 1]
+        if last.value in CLOSING:
+            open := opening_of(tokens, start - 1)
+            if open == -1: break
+            start = open
+            if last.value in [TEXT_END, "}"] or start == 0: break
+            before := tokens[start - 1]
+            if (before.is_name() and not is_keyword(before.value)) or before.value in [")", "]"]: continue
+            break
+        else if last.is_name() or last.value.is_digit():
+            start--
+            if value_at(tokens, start - 1) != ".": break
+            start--
+        else: break
+    tokens[start..<end]
+
+# The models, functions and variables of a program. It also notes in which function and model each line is.
+scan(raw: [text], lines: [Line]): [Word] =
+    scanner := Scanner(raw)
+    model_name, inner, in_c, function_indent := "", 0, false, 0
+    for number, line in lines:
+        if line.tokens.length == 0 or line.starts_long:
+            line.scope = scanner.scope
+            line.model_name = model_name
+            continue
+        scanner.line = number
+        tokens := if line.tokens[0].value == "keep": line.tokens[1..] else: line.tokens
+        if line.indent == 0:
+            model_name = ""
+            in_c = false
+        if scanner.scope >= 0 and line.indent <= function_indent: scanner.scope = -1
+        if tokens.length == 0: continue
+        first := tokens[0].value
+        if line.indent == 0 and first == "model" and tokens.length > 1 and tokens[1].is_name():
+            model_name = tokens[1].value
+            inner = 0
+            scanner.add(tokens[1], "model")
+            end := 1
+            if value_at(tokens, 2) == "(":
+                end = closing_of(tokens, 2)
+                if end == -1: end = tokens.length
+                scanner.add_inputs(tokens[3..<end], "field", model_name)
+            for part in parts_of(tokens[min(end + 2, tokens.length)..]): add_case(scanner, part, model_name)
+        else if line.indent == 0 and first == "type" and value_at(tokens, 2) == "=": scanner.add(tokens[1], "model", "", type_text(tokens[3..]))
+        else if line.indent == 0 and first == "use": in_c = tokens.last().value == ":"
+        else if in_c:
+            end := if value_at(tokens, 1) == "(": closing_of(tokens, 1) else: -1
+            if end > 0: scanner.add(tokens[0], "function", "", if end + 2 < tokens.length: type_text(tokens[end + 2..]) else: "")
+        else:
+            if inner == 0: inner = line.indent
+            direct := model_name != "" and line.indent == inner
+            end := head_end(tokens, 0)
+            if end > 0:
+                equals := find_symbol(tokens, ["="], end + 1)
+                type := if value_at(tokens, end + 1) == ":" and equals > 0: type_text(tokens[end + 2..<equals]) else: ""
+                body: [Token] = if equals > 0: tokens[equals + 1..] else: []
+                scanner.add(tokens[0], if direct: "method" else: "function", if direct: model_name else: "", type, body)
+                if scanner.scope == -1:
+                    scanner.scope = number
+                    function_indent = line.indent
+                scanner.add_inputs(tokens[2..<end], "variable")
+                if body.length > 0: scanner.add_line(body)
+            else if first == "test" and line.indent == 0:
+                scanner.scope = number
+                function_indent = 0
+                scanner.add_line(tokens)
+            else if direct and tokens[0].is_kind(): for part in parts_of(tokens): add_case(scanner, part, model_name)
+            else if direct and tokens[0].is_name() and value_at(tokens, 1) in ["", ":", "="]: scanner.add_inputs(tokens, "field", model_name)
+            else if not direct: scanner.add_line(tokens)
+        line.scope = scanner.scope
+        line.model_name = model_name
+    scanner.words
+
+# One kind of a model that is one of several kinds: Circle(radius)
+add_case(scanner: Scanner, tokens: [Token], model_name: text) =
+    if tokens.length > 0 and tokens[0].is_kind():
+        scanner.add(tokens[0], "case", model_name)
+        end := if value_at(tokens, 1) == "(": closing_of(tokens, 1) else: -1
+        if end > 0: scanner.add_inputs(tokens[2..<end], "field", model_name)
+
+# The types of values, written as in Kurz: "text", "[int]", "\{text: Item}", "Item". "[]" and "\{}" are a list and a map
+# of something that is not clear, and "" is not clear at all.
+FUNCTION_TYPES :: {
+    read = "text", ask = "text", text = "text", char = "text", to_json = "text", secret = "text", environment = "text", escape_html = "text", sha256 = "text", hmac = "text", hash_password = "text",
+    now = "Time", today = "Time", parse_time = "Time", Time = "Time", screen = "Area", table = "table", fetch = "Response", send = "Response", Response = "Response", page = "Response", file = "Response", redirect = "Response",
+    start_fetch = "Loading", start_send = "Loading", Controls = "Controls", TextField = "TextField", TextBox = "TextBox", ScrollView = "ScrollView", TreeView = "TreeView",
+    read_csv = "[\{text: text}]", arguments = "[text]", list_files = "[text]", read_bytes = "[int]", int = "int", random = "int", round = "int", floor = "int", ceil = "int", ask_number = "int",
+    sqrt = "float", sin = "float", cos = "float", tan = "float", log = "float", exp = "float", float = "float", file_exists = "bool"
+}
+METHOD_TYPES :: {
+    trim = "text", lower = "text", upper = "text", title = "text", replace = "text", replace_all = "text", join = "text", month_name = "text", clock = "text",
+    split = "[text]", lines = "[text]", words = "[text]", characters = "[text]", wrap = "[text]", bytes = "[int]", map = "[]", find_all = "[]",
+    add_days = "Time", add_hours = "Time", add_minutes = "Time", add_seconds = "Time", add_months = "Time", add_years = "Time", convert = "Time",
+    has = "bool", starts_with = "bool", ends_with = "bool", any = "bool", all = "bool", count = "int", find = "int", length = "int", average = "float",
+    drawing = "Drawing", answer = "Response"
+}
+AREA_PARTS :: ["shrink", "pad", "place", "dialog", "scroll", "middle", "box", "part"]
+KINDS_OF_TYPES :: {
+    Time = "time", Area = "area", Request = "request", Response = "response", Controls = "controls", Drawing = "drawing", Loading = "loading", table = "table",
+    TextField = "field", TextBox = "field", ScrollView = "field", TreeView = "tree", text = "text"
+}
+
+item_type(type: text): text =
+    if type.starts_with("[") and type.length > 2: type[1..-2]
+    else if type.starts_with("\{") and type.has(": "): type.after(": ")[..-2]
+    else if type == "text": "text"
+    else: ""
+
+key_type(type: text): text = if type.starts_with("\{") and type.has(": "): type[1..].before(": ") else: ""
+
+# Finds types. words are those of the program and of the files that it uses.
+model Finder:
+    words: [Word]
+    line: int
+    scope: int
+    model_name: text
+
+    # The variable or constant with a name that this line sees: the last one before it in the same function, or else in
+    # the main program
+    variable(name: text): Word or nothing =
+        found: Word or nothing = nothing
+        for word in words:
+            if word.name == name and word.kind in ["variable", "constant"] and (word.scope == scope or word.scope == -1):
+                if not found: found = word
+                else if word.scope > found.scope or (word.scope == found.scope and word.path == "" and word.line <= line): found = word
+        found
+
+    member(name: text, of: text): Word or nothing =
+        for word in words: if word.name == name and word.of == of and word.kind in ["field", "method"]: return word
+        nothing
+
+    word_type(word: Word, depth: int): text =
+        if word.type != "": return real_type(word.type)
+        if word.value.length == 0 or depth > 8: return ""
+        # what a variable holds was made in the line before, so x := x.trim() asks for the x above it
+        there := Finder(words, if word.kind == "variable" and word.part == WHOLE: word.line - 1 else: word.line, word.scope, if word.kind in ["field", "method"]: word.of else: "")
+        type := there.type_of(word.value, depth + 1)
+        if word.part == ITEM: if type.starts_with("\{"): key_type(type) else: item_type(type)
+        else if word.part == FIRST: if type.starts_with("\{"): key_type(type) else: "int"
+        else if word.part == SECOND: item_type(type)
+        else: type
+
+    # type Phonebook = {text: text}
+    real_type(type: text): text =
+        for word in words: if word.name == type and word.kind == "model" and word.type != "": return word.type
+        type
+
+    call_type(name: text, depth: int): text =
+        for word in words:
+            if word.name == name:
+                if word.kind == "model": return real_type(name)
+                if word.kind == "case": return word.of
+                if word.kind == "function" or (word.kind == "method" and word.of == model_name): return word_type(word, depth)
+        FUNCTION_TYPES.get(name, "")
+
+    name_type(name: text, depth: int): text =
+        if name in ["true", "false"]: return "bool"
+        if name == "self": return model_name
+        found := variable(name)
+        if found: return word_type(found, depth)
+        if model_name != "":
+            field := member(name, model_name)
+            if field: return word_type(field, depth)
+        for word in words: if word.name == name and word.kind == "case": return word.of
+        if name == "request": "Request" else: ""
+
+    # What type.name or type.name(...) gives
+    member_type(type: text, name: text, depth: int): text =
+        own := member(name, type)
+        if own: return word_type(own, depth)
+        if type.starts_with("[") or type.starts_with("\{"):
+            if name in ["copy", "sort", "where", "unique", "reverse", "top"]: return type
+            if name == "keys": return "[{key_type(type)}]"
+            if name == "values": return "[{item_type(type)}]"
+            if name in ["first", "last", "pop", "get", "min", "max", "sum", "remove_at", "remove_last", "heap_pop"]: return item_type(type)
+            if name == "group": return "\{text: {type}}"
+            if name == "by": return "\{text: {item_type(type)}}"
+            if name == "flat": return item_type(type)
+            if name == "chunks": return "[{type}]"
+            if name == "map" and type.starts_with("\{"): return "\{}"
+        if type == "text" and name == "reverse": return "text"
+        if type == "text" and name == "match": return "[text]"
+        if type == "Time" and name in ["text", "date", "weekday"]: return "text"
+        if type == "Area" and name in ["rows", "columns"]: return "[Area]"
+        if type == "Area" and name in AREA_PARTS: return "Area"
+        if type == "Request" and name in ["text", "path", "method"]: return "text"
+        if type == "Request" and name in ["values", "query", "headers", "cookies", "form"]: return "\{text: text}"
+        if type == "Response" and name == "text": return "text"
+        if type == "Response" and name == "headers": return "\{text: text}"
+        METHOD_TYPES.get(name, "")
+
+    type_of(tokens: [Token], depth: int = 0): text =
+        if tokens.length == 0 or depth > 8: return ""
+        first := tokens[0]
+        type := ""
+        i := 1
+        if first.value in OPENING:
+            end := closing_of(tokens, 0)
+            # a list or map that goes on in the next lines
+            if end == -1: return if first.value == "[": "[]" else if first.value == "\{": "\{}" else if first.value == TEXT_START: "text" else: ""
+            parts := parts_of(tokens[1..<end])
+            i = end + 1
+            if first.value == TEXT_START: type = "text"
+            else if first.value == "[":
+                if parts.length == 0: type = "[]"
+                else if find_symbol(parts[0], ["..", "..<"], 0) >= 0: type = "[int]"
+                else: type = "[{type_of(parts[0], depth + 1)}]"
+            else if first.value == "\{":
+                equals := if parts.length > 0: find_symbol(parts[0], ["="], 0) else: -1
+                type = if equals > 0: "\{text: {type_of(parts[0][equals + 1..], depth + 1)}}" else: "\{}"
+            else if parts.length == 1: type = type_of(parts[0], depth + 1)
+        else if first.value.is_digit(): type = "int"
+        else if first.value[0..0].is_digit(): type = if first.value.has("."): "float" else: "int"
+        else if first.is_name() and value_at(tokens, 1) == "(":
+            end := closing_of(tokens, 1)
+            type = call_type(first.value, depth + 1)
+            i = if end == -1: tokens.length else: end + 1
+        else if first.is_name() and not is_keyword(first.value) or first.value == "self": type = name_type(first.value, depth + 1)
+        else: return ""
+        while i < tokens.length:
+            if tokens[i].value == "." and i + 1 < tokens.length:
+                type = member_type(type, tokens[i + 1].value, depth + 1)
+                i += 2
+                if value_at(tokens, i) == "(":
+                    end := closing_of(tokens, i)
+                    i = if end == -1: tokens.length else: end + 1
+            else if tokens[i].value == "[":
+                end := closing_of(tokens, i)
+                if end == -1: return ""
+                if type != "text" and find_symbol(tokens[i + 1..<end], ["..", "..<"], 0) == -1: type = item_type(type)
+                i = end + 1
+            else if tokens[i].value in ["==", "!=", "<", ">", "<=", ">=", "and", "or", "in", "is", "not"]: return "bool"
+            else if tokens[i].value in ["+", "-", "*", "//"]:
+                other := type_of(tokens[i + 1..], depth + 1)
+                return if type == "int" and other == "float": other else: type
+            else: return if tokens[i].value == "/": "float" else: ""
+        type
+
+# The words that belong to a type
+kind_of_type(type: text): text =
+    if type.starts_with("["): "list"
+    else if type.starts_with("\{"): "map"
+    else: KINDS_OF_TYPES.get(type, type)
+
+one_of_each(words: [Word]): [Word] =
+    seen: {text: bool} = {}
+    kept: [Word] = []
+    for word in words:
+        if word.name not in seen:
+            seen.add(word.name)
+            kept.add(word)
+    kept
+
+# Where a place in a program is: the tokens before it, and what can be seen from there
+model Place:
+    before: [Token]
+    inside: text
+    finder: Finder
+
+place_at(program: Program, others: [Word], line: int, column: int): Place =
+    raw := if line < program.raw.length: program.raw[line].characters() else: []
+    old := if line < program.lines.length: program.lines[line] else: NO_LINE
+    here := read_line(raw[..<min(column, raw.length)], old.starts_long)
+    scope, model_name := old.scope, old.model_name
+    # a line that is still empty belongs to the function above it if it is further to the right
+    if old.tokens.length == 0:
+        indent := min(column, raw.length)
+        if scope >= 0 and program.lines[scope].indent >= indent: scope = -1
+        if indent == 0: model_name = ""
+    Place(here.tokens, here.inside, Finder(program.words + others, line, scope, model_name))
+
+# The words that fit at a place where a new word starts
+words_at(place: Place): [Word] =
+    nothing_there: [Word] = []
+    before := place.before
+    finder := place.finder
+    last := value_at(before, before.length - 1)
+    if last == ".":
+        end := before.length - 1
+        ahead := value_at(before, end - 1)
+        if ahead != "" and ahead[0..0].is_digit(): return nothing_there
+        chain := chain_before(before, end)
+        type := ""
+        if chain.length == 1 and chain[0].value == "it": type = item_type(finder.type_of(called_on(before[..<end - 1])))
+        else if chain.length > 0: type = finder.type_of(chain)
+        else if ahead in ["(", ",", "-"]: type = item_type(finder.type_of(called_on(before[..<end])))
+        kind := kind_of_type(type)
+        known := if type != "": LANGUAGE.where(.of == kind) else: nothing_there
+        own := finder.words.where(x => x.of == type and x.kind in ["field", "method"])
+        if type != "" and own.length > 0: return one_of_each(own + LANGUAGE.where(x => x.name == "copy" and x.of == "list"))
+        if known.length > 0: return known
+        if type in ["int", "float", "bool"]: return nothing_there
+        return one_of_each(finder.words.where(x => x.of != "" and x.kind != "case") + LANGUAGE.where(.of != ""))
+    if is_type_next(before, finder): return LANGUAGE.where(x => x.kind == "type" or x.name == "Time") + finder.words.where(.kind == "model")
+    if before.length > 0 and before[0].value in ["model", "type"] and before.length == 1: return nothing_there
+    if last in ["for", "catch"]: return nothing_there
+    seen: [Word] = []
+    # the ones of this function first, then the fields of the model, then the rest
+    for word in finder.words: if word.kind == "variable" and word.scope >= 0 and word.scope == finder.scope: seen.add(word)
+    if finder.model_name != "" and finder.scope >= 0: seen.add_all(finder.words.where(x => x.of == finder.model_name and x.kind in ["field", "method"]))
+    seen.add_all(finder.words.where(x => x.kind == "case" or (x.of == "" and x.scope == -1)))
+    one_of_each(seen + LANGUAGE.where(.of == ""))
+
+# Whether a type comes next: after name: in a model or between the inputs of a function
+is_type_next(before: [Token], finder: Finder): bool =
+    end := before.length
+    while end > 0 and before[end - 1].value == "[": end--
+    if value_at(before, end - 1) != ":" or end < 2 or not before[end - 2].is_name(): return false
+    if end == 2: return finder.model_name != "" and finder.scope == -1 and not is_keyword(before[0].value)
+    if value_at(before, end - 3) not in ["(", ","]: return false
+    # f(x: and model Item(x: but not {a: or print(x:
+    open := before[..<end - 2]
+    depth := 0
+    for i in open.length - 1..0 by -1:
+        if open[i].value in CLOSING: depth++
+        if open[i].value in OPENING:
+            if depth == 0: return open[i].value == "(" and (i == 1 or (i == 2 and open[0].value in ["model", "keep"]))
+            depth--
+    false
+
+# The suggestions at a place in a program. others are the words of the files that it uses.
+suggestions(program: Program, others: [Word], line: int, column: int): [Word] =
+    chars := if line < program.raw.length: program.raw[line].characters() else: []
+    start := start_of_word(chars, column)
+    place := place_at(program, others, line, start)
+    if place.inside != "" or (start < chars.length and start < column and chars[start].is_digit()): []
+    else: words_at(place).where(x => x.path != "" or x.line != line or x.column != start)
+
+is_word_part(c: text): bool = c == "_" or c.is_letter() or c.is_digit()
+
+start_of_word(chars: [text], column: int): int =
+    start := min(column, chars.length)
+    while start > 0 and is_word_part(chars[start - 1]): start--
+    start
+
+# What the word at a place means, the most likely first
+model Meaning:
+    name: text
+    start: int
+    found: [Word]
+
+meaning(program: Program, others: [Word], line: int, column: int): Meaning =
+    chars := if line < program.raw.length: program.raw[line].characters() else: []
+    start := start_of_word(chars, column)
+    end := start
+    while end < chars.length and is_word_part(chars[end]): end++
+    name := chars[start..<end].join("")
+    place := place_at(program, others, line, start)
+    found: [Word] = []
+    if name == "" or place.inside != "": return Meaning(name, start, found)
+    is_member := value_at(place.before, place.before.length - 1) == "."
+    # the place where a name is made means itself
+    for word in program.words: if word.line == line and word.column == start and word.name == name: return Meaning(name, start, [word])
+    if not is_member:
+        variable := place.finder.variable(name)
+        if variable: found.add(variable)
+    for word in words_at(place): if word.name == name and not (word.kind in ["variable", "constant"] and word.line >= 0): found.add(word)
+    Meaning(name, start, found)
+
+# The call around a place: its name, the words that it can be, and which input comes next
+model Call:
+    input: int
+    found: [Word]
+
+call_at(program: Program, others: [Word], line: int, column: int): Call =
+    place := place_at(program, others, line, column)
+    tokens := place.before
+    found: [Word] = []
+    if place.inside == "comment": return Call(0, found)
+    depth, input := 0, 0
+    for i in tokens.length - 1..0 by -1:
+        value := tokens[i].value
+        # an open quote does not end the call: greet("An
+        if value in CLOSING: depth++
+        else if value in OPENING and depth > 0: depth--
+        else if value == TEXT_START: input = 0
+        else if value == "," and depth == 0: input++
+        else if value == "(" and i > 0 and tokens[i - 1].is_name() and head_end(program.lines[line].tokens, i - 1) == -1:
+            called := meaning(program, others, line, tokens[i - 1].column).found
+            return Call(input, called.where(x => x.form.has("(") and x.kind != "variable" and x.kind != "keyword"))
+        else if value == "(": input = 0
+        else if value in OPENING: input = 0
+    Call(0, found)
+
+# The part of a form that shows how to call it: add(a, b = 2) from add(a, b = 2) = a + b
+model Signature:
+    label: text
+    inputs: [text]
+
+signature(word: Word): Signature =
+    chars := word.form.characters()
+    start := word.form.find("{word.name}(")
+    inputs: [text] = []
+    if start == -1: return Signature(word.form, inputs)
+    tokens := read_line(chars, false).tokens
+    open := 0
+    while open < tokens.length and tokens[open].column != start + word.name.length: open++
+    end := if open < tokens.length: closing_of(tokens, open) else: -1
+    if end == -1: return Signature(word.form, inputs)
+    for part in parts_of(tokens[open + 1..<end]):
+        if part.length > 0: inputs.add(chars[part[0].column..<last_column(part.last())].join(""))
+    Signature(chars[start..tokens[end].column].join(""), inputs)
+
+last_column(token: Token): int = token.column + if token.value in [TEXT_START, TEXT_END]: 1 else: token.value.length
+
+# The files and packages that a program uses: "bank.kurz" or money
+used_files(program: Program): [text] =
+    found: [text] = []
+    for i, line in program.lines:
+        if line.indent == 0 and line.tokens.length > 1 and line.tokens[0].value == "use":
+            quoted := program.raw[i].match("^use \"([^\"]+\.kurz)\"")
+            if quoted.length > 0: found.add(quoted[0])
+            else if line.tokens[1].is_name(): found.add(line.tokens[1].value)
+    found
+
+# A mistake that the compiler wrote
+model Mistake:
+    file: text
+    line: int
+    message: text
+
+mistakes(output: text): [Mistake] =
+    found: [Mistake] = []
+    for line in output.lines():
+        parts := line.match("^(.+\.kurz), line (\d+): (.*)$")
+        if parts.length == 3: found.add(Mistake(parts[0], int(parts[1]) - 1, parts[2].trim()))
+    found
+
+# Tests. The program is the one that the VS Code extension is tested with, and a little more.
+EXAMPLE :: """LIMIT :: 5   # not_this := 1
+model Item(name, price, count = 1):
+    total() = price * count
+model Shape:
+    Circle(radius)
+    Empty
+model User:
+    email: text
+    age: int = 0
+    greet(other: text) = "hi \{other}"
+items := [Item("tea", 2.5)]
+tea := Item("tea", 2)
+ages := \{Ana = 3}
+word := "hello world"
+low, high := 1, 2
+# Divides by two
+half(x: float): float = x / 2
+long := \"""
+fake := 1
+\"""
+for i, (a, b) in zip(items, items): print(i)
+try: fail("no")
+catch problem: print(problem)
+due := now().add_days(3)
+size := items.length
+for item in items: print(item.name)
+shop(user: User, open = true) =
+    greeting := user.greet("you")
+    greeting.lower()
+"""
+
+test_names(kind, of) = one_of_each(read_program(EXAMPLE).words.where(x => x.kind == kind and x.of == of)).map(.name).join(" ")
+
+test "names":
+    check(test_names("model", "") == "Item Shape User")
+    check(test_names("field", "Item") == "name price count")
+    check(test_names("method", "Item") == "total")
+    check(test_names("case", "Shape") == "Circle Empty")
+    check(test_names("field", "User") == "email age")
+    check(test_names("method", "User") == "greet")
+    check(test_names("function", "") == "half shop")
+    check(test_names("constant", "") == "LIMIT")
+    variables := test_names("variable", "").split(" ")
+    for name in "items tea ages word low high x long i a b problem due size other item user open greeting".split(" "): check(name in variables, name)
+    for name in "fake not_this print if".split(" "): check(name not in variables, name)
+
+test_after(line: text): [text] =
+    program := read_program("{EXAMPLE}{line}")
+    none: [Word] = []
+    suggestions(program, none, program.raw.length - 1, program.raw.last().length).map(.name)
+
+test_has(line: text, yes: text, no: text) =
+    found := test_after(line)
+    for name in yes.split(): check(name in found, "{line} should suggest {name}")
+    for name in no.split(): check(name not in found, "{line} should not suggest {name}")
+
+test "suggestions":
+    test_has("pr", "print items half LIMIT Item Circle while true match PI serve read_csv", "total price starts_with greeting other")
+    test_has("word.", "starts_with upper length find_all", "add keys total")
+    test_has("items.", "add sort heap_push length", "upper keys total")
+    test_has("ages.", "keys get remove", "upper add_all")
+    test_has("tea.", "name price count total", "upper keys email")
+    test_has("tea.to", "total", "")
+    test_has("due.", "add_days weekday year", "upper keys")
+    test_has("\"abc\".", "upper", "keys")
+    test_has("mystery.", "upper keys total email add", "")
+    test_has("screen().", "rows box list", "upper")
+    test_has("print(\"\{wor", "word print", "")
+    test_has("print(\"\{word.", "upper", "keys")
+    test_has("word.split(\",\").", "add join", "upper")
+    test_has("f(x: ", "int text Item User", "print items")
+    test_has("print(x: ", "", "")
+    for line in ["print(\"wor", "# wor", "x := 3.", "model Ne", "for it"]: check(test_after(line).length == 0, line)
+
+test "types":
+    test_has("items[0].", "price total", "upper add")
+    test_has("items.where(.count > 1).first().", "price total", "upper")
+    test_has("items.sum(.", "price total", "upper add")
+    test_has("items.where(it.", "price total", "upper add")
+    test_has("items.map(x => x.", "price total", "upper add")
+    test_has("ages.keys()[0].", "upper", "keys")
+    test_has("word[..<3].", "upper", "keys")
+    test_has("half(2).", "", "upper")
+    test_has("for x in items: x.", "price", "upper")
+    test_has("f(user: User) = user.", "email greet", "upper price")
+    test_has("f(names: [text]) =\n    for i, name in names:\n        name.", "upper", "keys price")
+    test_has("f(names: \{text: Item}) =\n    for key, value in names:\n        value.", "price", "keys upper")
+    test_has("f(given: text) =\n    given := given.trim()\n    given.", "upper", "keys")
+    test_has("model Cart:\n    items: [Item]\n    first() = items[0].", "price", "upper")
+    test_has("model Cart:\n    parts: [Item]\n    first() =\n        pa", "parts first", "email")
+    test_has("loop := loop.", "upper", "")
+
+test "a function sees only its own variables":
+    program := read_program("a(first_input) =\n    one := 1\n    \nb(second_input) =\n    \nprint(1)")
+    none: [Word] = []
+    inside := suggestions(program, none, 4, 4).map(.name)
+    check("second_input" in inside and "first_input" not in inside and "one" not in inside)
+    check("first_input" in suggestions(program, none, 2, 4).map(.name))
+    check("second_input" not in suggestions(program, none, 5, 0).map(.name))
+
+test_meaning(source: text, line: int, column: int): Meaning =
+    none: [Word] = []
+    meaning(read_program(source), none, line, column)
+
+test "meanings":
+    check(test_meaning(EXAMPLE, 10, 11).found[0].kind == "model")
+    check(test_meaning("items := [1]\nitems.sort()", 1, 8).found[0].form == ".sort()")
+    check(test_meaning("# Divides by two\n# or less\nhalf(x) = x / 2\nhalf(1)", 3, 2).found[0].about == "Divides by two or less")
+    # x of the second function, not of the first
+    found := test_meaning("a(x) = x\nb(x) = x + 1", 1, 7)
+    check(found.found[0].line == 1 and found.found[0].column == 2)
+    check(test_meaning("é := \"ü\"; x := 1\nprint(é)", 1, 6).found[0].column == 0)
+    check(test_meaning("print(1)", 0, 6).found.length == 0)
+
+test_call(line: text): text =
+    none: [Word] = []
+    program := read_program("{EXAMPLE}{line}")
+    call := call_at(program, none, program.raw.length - 1, program.raw.last().length)
+    if call.found: "{signature(call.found[0]).label} {call.input}" else: ""
+
+test "inputs of a call":
+    check(test_call("half(") == "half(x: float) 0")
+    check(test_call("shop(tea, ") == "shop(user: User, open = true) 1")
+    check(test_call("shop([1, 2], half(1), ") == "shop(user: User, open = true) 2")
+    check(test_call("tea.greet(\"a, b") == "")
+    check(test_call("shop(\"a, b") == "shop(user: User, open = true) 0")
+    check(test_call("Item(\"tea\", ") == "Item(name, price, count = 1) 1")
+    check(test_call("word.replace(") == "replace(old, new) 0")
+    check(test_call("half(1)") == "")
+    check(test_call("f(x, ") == "")
+
+test "files and mistakes":
+    check(used_files(read_program("use \"bank.kurz\"\nuse money\nuse \"tools.c\":\n    cube(x: int): int\n")) == ["bank.kurz", "money"])
+    found := mistakes("a b.kurz, line 3: this is wrong\n    x = 1\n")
+    check(found.length == 1 and found[0].file == "a b.kurz" and found[0].line == 2 and found[0].message == "this is wrong")
+
+test "programs that are not finished":
+    for line in ["(", ")", "}", "]", "\"", "\{", "model", "model X(", "for", "for x in", "use", "type", "type X", "test", "f(", "f(x", "f(x) =", "keep", "x :=", ":=", "x.", ".", "=>", "catch", "match", "\\", "\"\"\"", "x: [", "\"\{", "Circle(r):", "use \"", "x :: ", ",", "a, := 1"]:
+        for column in 0..line.length:
+            program := read_program("{line}\n{line}\n    {line}")
+            none: [Word] = []
+            for number in 0..2:
+                ignored := suggestions(program, none, number, column)
+                ignored_too := meaning(program, none, number, column)
+                ignored_call := call_at(program, none, number, column)

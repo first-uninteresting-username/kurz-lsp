@@ -1,0 +1,27 @@
+# Makes words.kurz, the words of the language with their explanations, from the list that the VS Code extension makes from
+# the documentation: kurz run make_words.kurz, or kurz run make_words.kurz <a words.json>
+model Entry:
+    name: text
+    kind: text
+    of: text
+    form: text
+    about: text
+
+LIST := "https://raw.githubusercontent.com/kurz-lang/vscode-kurz/main/words.json"
+
+quoted(value: text): text = to_json(value).replace("\{", "\\\{")
+
+source := ""
+if arguments(): source = read(arguments()[0])
+else:
+    answer := fetch(LIST)
+    if answer.status != 200: exit("{LIST} answered {answer.status}")
+    source = answer.text
+entries := from_json(source, [Entry])
+lines := ["# The words of the language. Made by make_words.kurz, so do not change it here.", "LANGUAGE :: ["]
+for i, x in entries:
+    comma := if i < entries.length - 1: "," else: ""
+    lines.add("    Word({quoted(x.name)}, {quoted(x.kind)}, {quoted(x.of)}, {quoted(x.form)}, {quoted(x.about)}){comma}")
+lines.add("]\n")
+write("words.kurz", lines.join("\n"))
+print("{entries.length} words")
