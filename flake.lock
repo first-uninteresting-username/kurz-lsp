@@ -1,0 +1,44 @@
+{
+  "nodes": {
+    "kurz": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798298235,
+        "narHash": "sha256-+rIHD/5ODnLeKwZgOl22twooDUAMUbR5434uApOVVpI=",
+        "owner": "kurz-lang",
+        "repo": "kurz",
+        "rev": "c1280e193fc62c942b2f90afd96358e71d648b9c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "kurz-lang",
+        "repo": "kurz",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798133650,
+        "narHash": "sha256-2rvXFYkA23euPm2t5DRYd3QPDFRqZ29gRciOCJCUpuU=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "cdaea047fcab9e534ffff5011e32872ec500665d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "kurz": "kurz",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

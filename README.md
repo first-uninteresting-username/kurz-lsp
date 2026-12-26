@@ -27,6 +27,25 @@ The first time, Kurz downloads Clang for this (about 100 MB), because of the C f
 
 The server uses the `kurz` that is in your `PATH`. For another one, give its place: `kurz-lsp /home/ana/kurz/kurz`.
 
+### With Nix
+
+The flake has three packages:
+
+| Package | What it is |
+|---|---|
+| `kurz-lsp` | The server. It uses the `kurz` in your `PATH`, or else one that comes with it |
+| `kurz` | [Kurz](https://github.com/kurz-lang/kurz) itself, with everything that it needs to run and build programs |
+| `kurz-format` | `kurz format` as a command of its own, for tools that want one |
+
+```
+nix run github:first-uninteresting-username/kurz-lsp#kurz -- run game.kurz
+nix profile install github:first-uninteresting-username/kurz-lsp#kurz github:first-uninteresting-username/kurz-lsp#kurz-lsp
+```
+
+`kurz` keeps its machine code in `~/.cache/kurz`. On NixOS, `kurz run` works as it is, but a program made by `kurz build` needs [nix-ld](https://github.com/nix-community/nix-ld) or `patchelf` to start, like any program that was not made for NixOS. Such a program also looks for SQLite, PostgreSQL and OpenSSL on the computer, if it uses tables or HTTPS.
+
+It works on Linux (64-bit Intel, AMD and Arm) and on Macs with Apple chips.
+
 ## Editors
 
 **Helix**, in `languages.toml`:
