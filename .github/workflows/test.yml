@@ -58,5 +58,3 @@ jobs:
           nix build .#kurz-lsp -o server
           nix build .#kurz -o kurz
           kurz/bin/kurz run tests/run.kurz server/bin/kurz-lsp "$PWD/kurz/bin/kurz"
-      - name: Format a program
-        run: nix run .#kurz-format -- tests/bank.kurz

@@ -29,13 +29,12 @@ The server uses the `kurz` that is in your `PATH`. For another one, give its pla
 
 ### With Nix
 
-The flake has three packages:
+The flake has two packages:
 
 | Package | What it is |
 |---|---|
 | `kurz-lsp` | The server. It uses the `kurz` in your `PATH`, or else one that comes with it |
 | `kurz` | [Kurz](https://github.com/kurz-lang/kurz) itself, with everything that it needs to run and build programs |
-| `kurz-format` | `kurz format` as a command of its own, for tools that want one |
 
 ```
 nix run github:first-uninteresting-username/kurz-lsp#kurz -- run game.kurz

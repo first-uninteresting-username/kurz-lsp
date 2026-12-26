@@ -8,4 +8,4 @@ The first version.
 - Suggestions while you type: the names in your program and in the files it uses, all built-in functions, and after a dot what fits there.
 - Explanations, the inputs of a function while you call it, go to definition, and an outline.
 - The usual layout, with `kurz format`.
-- A Nix flake with the server, Kurz itself, and `kurz-format`.
+- A Nix flake with the server and Kurz itself.

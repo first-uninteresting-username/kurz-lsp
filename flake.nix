@@ -171,10 +171,6 @@
           default = kurz-lsp;
           kurz-lsp = serverFor pkgs name;
           kurz = kurzFor pkgs name;
-          # The formatter of Kurz itself, as a command of its own
-          kurz-format = pkgs.writeShellScriptBin "kurz-format" ''
-            exec ${lib.getExe (compilerFor pkgs name)} format "$@"
-          '';
         }
       );
 
